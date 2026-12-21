@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from pathlib import Path
 
 _LARGE_TEXT_SCALE = 1.35
 
@@ -26,13 +27,18 @@ QLabel#brand {
     color: #145A4A;
     font-size: 28px;
     font-weight: 700;
-    letter-spacing: 0.5px;
 }
 
 QLabel#headline {
     color: #1E2F2A;
     font-size: 22px;
     font-weight: 600;
+}
+
+QLabel#celebrateTitle {
+    color: #145A4A;
+    font-size: 36px;
+    font-weight: 700;
 }
 
 QLabel#subhead {
@@ -72,7 +78,6 @@ QLabel#exerciseTitle {
 QLabel#instruction {
     color: #2C3E38;
     font-size: 16px;
-    line-height: 1.4;
 }
 
 QFrame#panel {
@@ -144,14 +149,6 @@ QPushButton#secondary:hover {
     background: rgba(27, 107, 88, 0.08);
 }
 
-QPushButton#danger {
-    background: #8B4A3A;
-}
-
-QPushButton#danger:hover {
-    background: #733C2F;
-}
-
 QPushButton#ghost {
     background: rgba(255, 255, 255, 0.18);
     color: white;
@@ -216,8 +213,8 @@ QProgressBar {
     color: #0F3D34;
     font-weight: 600;
     font-size: 12px;
-    min-height: 16px;
-    max-height: 16px;
+    min-height: 18px;
+    max-height: 18px;
 }
 
 QProgressBar::chunk {
@@ -233,18 +230,6 @@ QCheckBox {
     font-size: 15px;
     color: #1E2F2A;
     spacing: 10px;
-}
-
-QCheckBox::indicator {
-    width: 22px;
-    height: 22px;
-    border-radius: 6px;
-    border: 2px solid #1B6B58;
-    background: white;
-}
-
-QCheckBox::indicator:checked {
-    background: #1B6B58;
 }
 
 QTextEdit, QPlainTextEdit {
@@ -276,45 +261,48 @@ QScrollBar::handle:vertical {
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
     height: 0;
 }
-
-QTabWidget::pane {
-    border: none;
-    background: transparent;
-}
-
-QTabBar::tab {
-    background: transparent;
-    color: #5F726B;
-    padding: 10px 18px;
-    margin-right: 4px;
-    border-radius: 8px;
-    font-size: 14px;
-    font-weight: 600;
-}
-
-QTabBar::tab:selected {
-    background: #1B6B58;
-    color: white;
-}
-
-QTabBar::tab:hover:!selected {
-    background: rgba(27, 107, 88, 0.12);
-}
 """
 
 
-def build_stylesheet(large_text: bool = False) -> str:
-    """Return the app stylesheet, optionally with enlarged type."""
+def _checkbox_stylesheet(checkmark_path: str | Path) -> str:
+    """Custom checkbox indicator with a visible checkmark image."""
+    url = Path(checkmark_path).resolve().as_posix()
+    return f"""
+QCheckBox::indicator {{
+    width: 22px;
+    height: 22px;
+    border-radius: 6px;
+    border: 2px solid #1B6B58;
+    background: white;
+}}
+
+QCheckBox::indicator:checked {{
+    background: #1B6B58;
+    border: 2px solid #1B6B58;
+    image: url("{url}");
+}}
+"""
+
+
+def build_stylesheet(
+    large_text: bool = False,
+    checkmark_path: str | Path | None = None,
+) -> str:
+    """Return the app stylesheet, optionally with enlarged type and checkmark icon."""
+    sheet = STYLESHEET
+    if checkmark_path is not None:
+        sheet = f"{sheet}\n{_checkbox_stylesheet(checkmark_path)}"
+
     if not large_text:
-        return STYLESHEET
+        return sheet
 
     def _bump_font(match: re.Match[str]) -> str:
         size = int(match.group(1))
         return f"font-size: {max(1, round(size * _LARGE_TEXT_SCALE))}px"
 
-    sheet = re.sub(r"font-size:\s*(\d+)px", _bump_font, STYLESHEET)
-    # Give progress labels room so larger type is not clipped.
+    sheet = re.sub(r"font-size:\s*(\d+)px", _bump_font, sheet)
+    # Give progress labels extra room so larger type is not clipped on macOS.
     return sheet.replace(
-        "min-height: 16px;\n    max-height: 16px;",
-        "min-height: 22px;\n    max-height: 22px;",
+        "min-height: 18px;\n    max-height: 18px;",
+        "min-height: 28px;\n    max-height: 28px;",
     )

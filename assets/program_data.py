@@ -198,7 +198,7 @@ PROGRAMS: dict[int, DayProgram] = {
                 "20–30 sec each",
                 "Cross ankle over opposite knee if comfortable, or rest "
                 "ankle on shin. Sit tall and breathe.",
-                "Skip the cross if knees complain — use a gentle figure-4.",
+                "Skip the cross if knees complain — keep the foot on the floor or rest the ankle on your shin.",
                 "stretch",
             ),
             Exercise(

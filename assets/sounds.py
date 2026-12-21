@@ -53,6 +53,7 @@ def _asset_path(name: str) -> Path:
         return bundled
     return _writable_assets_dir() / f"{name}.wav"
 
+
 # name -> (volume, generator notes)
 # Each note: (frequency_hz, duration_sec)
 _SOUND_SPECS: dict[str, tuple[float, list[tuple[float, float]]]] = {
@@ -65,7 +66,24 @@ _SOUND_SPECS: dict[str, tuple[float, list[tuple[float, float]]]] = {
 }
 
 _effects: dict[str, QSoundEffect] = {}
+_resolved_paths: dict[str, Path] = {}
+_assets_checked = False
+_enabled = True
 _SAMPLE_RATE = 22050
+
+
+def is_enabled() -> bool:
+    return _enabled
+
+
+def set_enabled(enabled: bool) -> None:
+    global _enabled
+    _enabled = bool(enabled)
+
+
+def _error_status() -> object:
+    status_enum = getattr(QSoundEffect, "Status", QSoundEffect)
+    return status_enum.Error
 
 
 def _write_chime(
@@ -108,31 +126,54 @@ def _write_chime(
 
 def ensure_assets() -> None:
     """Ensure every effect exists without writing into the app bundle."""
+    global _assets_checked
     for name, (_volume, notes) in _SOUND_SPECS.items():
-        if _bundled_asset_path(name) is None:
-            path = _writable_assets_dir() / f"{name}.wav"
-            if not path.is_file():
-                _write_chime(path, notes)
+        bundled = _bundled_asset_path(name)
+        if bundled is not None:
+            _resolved_paths[name] = bundled
+            continue
+        path = _writable_assets_dir() / f"{name}.wav"
+        if not path.is_file():
+            _write_chime(path, notes)
+        _resolved_paths[name] = path
+    _assets_checked = True
+
+
+def _get_effect(name: str) -> QSoundEffect | None:
+    effect = _effects.get(name)
+    if effect is not None:
+        return effect
+
+    if not _assets_checked:
+        ensure_assets()
+    path = _resolved_paths.get(name) or _asset_path(name)
+    if not path.is_file():
+        return None
+
+    volume, _notes = _SOUND_SPECS[name]
+    effect = QSoundEffect()
+    effect.setSource(QUrl.fromLocalFile(str(path)))
+    effect.setVolume(volume)
+    _effects[name] = effect
+    return effect
+
+
+def preload() -> None:
+    """Preload all sound effects so async decoding completes before first click."""
+    if not _enabled:
+        return
+    if not _assets_checked:
+        ensure_assets()
+    for name in _SOUND_SPECS:
+        _get_effect(name)
 
 
 def play(name: str) -> None:
-    """Play a named soft sound effect, if available."""
-    if name not in _SOUND_SPECS:
+    """Play a named soft sound effect, if enabled and available."""
+    if not _enabled or name not in _SOUND_SPECS:
         return
-    ensure_assets()
-    path = _asset_path(name)
-    if not path.is_file():
-        return
-
-    effect = _effects.get(name)
-    if effect is None:
-        volume, _notes = _SOUND_SPECS[name]
-        effect = QSoundEffect()
-        effect.setSource(QUrl.fromLocalFile(str(path)))
-        effect.setVolume(volume)
-        _effects[name] = effect
-
-    if effect.status() != QSoundEffect.Error:
+    effect = _get_effect(name)
+    if effect is not None and effect.status() != _error_status():
         effect.play()
 
 
