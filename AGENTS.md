@@ -66,25 +66,30 @@ There is no backend, database server, or network API. `main.py` sits at the repo
     "YYYY-MM-DD": "Free-text workout journal note"
   },
   "settings": {
-    "large_text": false
+    "large_text": false,
+    "sound_enabled": true
   }
 }
 ```
 - Exercise keys inside `"exercises"` are stringified 0-based indices (`str(exercise_index)`), matching their order in `DayProgram.exercises`. Changing or reordering exercises for a day can shift historical index meanings.
 - `storage.streak_count()` counts consecutive finished days ending today, or ending yesterday if today is not yet finished.
-- `storage.load_progress()` falls back silently to empty dicts on missing or corrupted JSON.
+- `storage.load_progress()` validates dict types and falls back cleanly to empty dicts on missing, corrupted, or mistyped JSON.
+- `storage.save_progress()` writes atomically via a temp file + `os.replace()`.
+- Unchecking an exercise via `mark_exercise_done(..., False)` also clears `"finished"` so the day status and streak remain consistent.
 
 ### Styling & Large Text gotchas
-- Most widgets are styled via `objectName` selectors in `assets/styles.py` (e.g., `brand`, `headline`, `subhead`, `muted`, `statValue`, `statLabel`, `timerDisplay`, `exerciseTitle`, `instruction`, `panel`, `heroPanel`, `heroTitle`, `heroSub`, `heroChip`, `secondary`, `danger`, `ghost`, `navBtn`).
-- Two places override styles inline in `main.py`:
-  - `CompletionView`: `self.celebrate.setStyleSheet("color: #145A4A; font-size: 36px;")` (does **not** auto-scale via `build_stylesheet()`).
-  - `DetailView.show_exercise()`: explicitly sets `cat_size = 17 if get_large_text() else 13` in an inline stylesheet. If you add inline `font-size` styles, handle `get_large_text()` explicitly or move them to `assets/styles.py`.
+- Most widgets are styled via `objectName` selectors in `assets/styles.py` (e.g., `brand`, `headline`, `celebrateTitle`, `subhead`, `muted`, `statValue`, `statLabel`, `timerDisplay`, `exerciseTitle`, `instruction`, `panel`, `heroPanel`, `heroTitle`, `heroSub`, `heroChip`, `secondary`, `ghost`, `navBtn`).
+- `build_stylesheet(large_text, checkmark_path=...)` scales all `font-size: Npx` rules by `1.35×`, bumps `QProgressBar` height from `18px` to `28px`, and injects `assets/check_mark.png` into `QCheckBox::indicator:checked` so checkmarks render cleanly under Qt `Fusion`.
+- `DetailView.show_exercise()` explicitly sets `cat_size = 17 if get_large_text() else 13` in an inline stylesheet. If you add inline `font-size` styles, handle `get_large_text()` explicitly or move them to `assets/styles.py`.
+- Avoid unsupported Qt QSS properties such as `line-height` and fractional `letter-spacing`.
 - Sidebar `active` navigation styling uses dynamic property `active` followed by `unpolish()`/`polish()`.
 
 ### Session flow
-- `ExerciseSession` is instantiated fresh on every session start with `warm_up` + all `program.exercises` + `cool_down`.
-- Advancing past or skipping the final step (or letting its timer expire) marks the day finished and emits `finished`, which transitions to `CompletionView`.
-- Clicking a movement row in `TodayView` opens `DetailView`, where checking/unchecking writes immediately via `mark_exercise_done()`.
+- `ExerciseSession` is instantiated fresh on every session start with `day_key`, `warm_up` + all `program.exercises` + `cool_down` (each including a safety tip), and keyboard shortcuts (`Space`, `Left`, `Right`, `Escape`).
+- Skipping a step (`_skip()`) calls `_next_step(mark_done=False)` so it does not mark skipped movements complete.
+- Navigating away via the sidebar while a timer is running prompts to confirm and stops the timer via `ExerciseSession.stop()`.
+- Advancing past or skipping the final step (or letting its timer expire after showing `00:00`) marks the session's `day_key` finished and emits `finished`, transitioning to `CompletionView`.
+- Clicking a movement row in `TodayView` opens `DetailView`, where checking/unchecking writes immediately via `mark_exercise_done()` for that `day_key`.
 
 ## Common Tasks
 
@@ -95,11 +100,13 @@ There is no backend, database server, or network API. `main.py` sits at the repo
 
 ## Verification & Commands
 
-There is currently no automated test suite, linter config, or CI workflow in this repository.
-
 - **Syntax check (works headless on Linux/macOS):**
   ```bash
-  python3 -m py_compile main.py assets/*.py senior_fit.spec
+  python3 -m py_compile main.py assets/*.py tests/*.py senior_fit.spec
+  ```
+- **Run unit tests (stdlib `unittest`, headless, no PySide6 required):**
+  ```bash
+  python3 -m unittest discover -s tests -v
   ```
 - **Run from source (requires display server):**
   ```bash
