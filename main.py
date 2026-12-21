@@ -28,7 +28,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from program_data import (
+from assets import sounds
+from assets.program_data import (
     CATEGORY_COLORS,
     HYDRATION_CUES,
     SAFETY_TIPS,
@@ -37,7 +38,7 @@ from program_data import (
     program_for_weekday,
     total_active_seconds,
 )
-from storage import (
+from assets.storage import (
     get_day_state,
     get_large_text,
     get_note,
@@ -49,8 +50,7 @@ from storage import (
     today_key,
     week_completion_map,
 )
-from styles import build_stylesheet
-import sounds
+from assets.styles import build_stylesheet
 
 
 WEEKDAY_NAMES = (

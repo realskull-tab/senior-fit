@@ -11,9 +11,9 @@ from pathlib import Path
 from PySide6.QtCore import QUrl
 from PySide6.QtMultimedia import QSoundEffect
 
-# Read-only application resources. PyInstaller places bundled data files beside
-# the frozen Python modules, so this also works inside a macOS .app bundle.
-ASSETS_DIR = Path(__file__).resolve().parent / "assets"
+# Read-only application resources. sounds.py lives inside assets/, and PyInstaller
+# bundles media files under assets/ inside the app bundle.
+ASSETS_DIR = Path(__file__).resolve().parent
 
 
 def _writable_assets_dir() -> Path:
@@ -30,10 +30,26 @@ def _writable_assets_dir() -> Path:
     return path
 
 
+def _bundled_asset_path(name: str) -> Path | None:
+    """Find a bundled WAV in source mode or inside a PyInstaller macOS app bundle."""
+    filename = f"{name}.wav"
+    frozen_dir = Path(getattr(sys, "_MEIPASS", ASSETS_DIR)).resolve()
+    candidates = (
+        frozen_dir / "assets" / filename,
+        ASSETS_DIR / filename,
+        frozen_dir.parent / "Resources" / "assets" / filename,
+        ASSETS_DIR.parent / "Resources" / "assets" / filename,
+    )
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return None
+
+
 def _asset_path(name: str) -> Path:
     """Prefer the bundled WAV; use the writable cache only as a fallback."""
-    bundled = ASSETS_DIR / f"{name}.wav"
-    if bundled.is_file():
+    bundled = _bundled_asset_path(name)
+    if bundled is not None:
         return bundled
     return _writable_assets_dir() / f"{name}.wav"
 
@@ -93,7 +109,7 @@ def _write_chime(
 def ensure_assets() -> None:
     """Ensure every effect exists without writing into the app bundle."""
     for name, (_volume, notes) in _SOUND_SPECS.items():
-        if not (ASSETS_DIR / f"{name}.wav").is_file():
+        if _bundled_asset_path(name) is None:
             path = _writable_assets_dir() / f"{name}.wav"
             if not path.is_file():
                 _write_chime(path, notes)

@@ -76,17 +76,18 @@ See [BUILD_MACOS.md](BUILD_MACOS.md) for the full step-by-step build and verific
 
 ```text
 .
-├── main.py              # PySide6 GUI, views, navigation, timer session, and entry point
-├── program_data.py      # 7-day exercise catalog, safety tips, hydration cues, category colors
-├── storage.py           # Local JSON persistence (completions, notes, large_text, streaks)
-├── styles.py            # Coastal wellness QSS stylesheet and 1.35× large-text scaler
-├── sounds.py            # QSoundEffect playback and fallback WAV chime generator
-├── senior_fit.spec      # PyInstaller spec for Universal 2 macOS bundle (com.seniorfit.daily)
-├── requirements.txt     # Pinned dependencies for macOS 11 Big Sur+ compatibility
-├── run.sh               # Convenience launcher script (`exec python3 main.py "$@"`)
-├── BUILD_MACOS.md       # macOS Big Sur + Intel/Apple Silicon build instructions
-├── AGENTS.md            # Guidance and constraints for AI coding agents
+├── main.py                  # PySide6 GUI, views, navigation, timer session, and entry point
+├── senior_fit.spec          # PyInstaller spec for Universal 2 macOS bundle (com.seniorfit.daily)
+├── requirements.txt         # Pinned dependencies for macOS 11 Big Sur+ compatibility
+├── run.sh                   # Convenience launcher script (`exec python3 main.py "$@"`)
+├── BUILD_MACOS.md           # macOS Big Sur + Intel/Apple Silicon build instructions
+├── AGENTS.md                # Guidance and constraints for AI coding agents
 └── assets/
+    ├── __init__.py          # Package initializer
+    ├── program_data.py      # 7-day exercise catalog, safety tips, hydration cues, category colors
+    ├── storage.py           # Local JSON persistence (completions, notes, large_text, streaks)
+    ├── styles.py            # Coastal wellness QSS stylesheet and 1.35× large-text scaler
+    ├── sounds.py            # QSoundEffect playback and fallback WAV chime generator
     ├── senior_fit.icns      # macOS app bundle icon
     ├── senior_fit_logo.png  # Window/app logo
     ├── check.wav

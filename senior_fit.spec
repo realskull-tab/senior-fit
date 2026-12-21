@@ -13,10 +13,13 @@ if not ASSETS_DIR.is_dir():
 if not ICON_FILE.is_file():
     raise FileNotFoundError(f"Required macOS app icon not found: {ICON_FILE}")
 
-# Store the folder as "assets" in the bundle so sounds.py can resolve it
-# relative to its own bundled module file.
+# Bundle media files under "assets" in the app bundle so main.py and
+# assets/sounds.py can locate them in frozen mode without copying __pycache__
+# or duplicate .py source files alongside the compiled PYZ archive.
 datas = [
-    (str(ASSETS_DIR), "assets"),
+    (str(path), "assets")
+    for path in sorted(ASSETS_DIR.iterdir())
+    if path.is_file() and path.suffix.lower() in {".wav", ".png", ".icns"}
 ]
 
 a = Analysis(
