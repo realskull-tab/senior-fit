@@ -3,5 +3,5 @@
 from __future__ import annotations
 
 APP_NAME = "Senior Fit Daily"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
 GITHUB_REPO = "realskull-tab/senior-fit"
