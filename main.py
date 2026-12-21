@@ -4,10 +4,11 @@
 from __future__ import annotations
 
 import sys
+import threading
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import QObject, Qt, QTimer, Signal
 from PySide6.QtGui import QIcon, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
@@ -55,6 +56,13 @@ from assets.storage import (
     week_completion_map,
 )
 from assets.styles import build_stylesheet
+from assets.updater import (
+    StagedUpdate,
+    check_and_stage_update,
+    launch_install_helper,
+    log_updater,
+)
+from assets.version import APP_VERSION
 
 
 WEEKDAY_NAMES = (
@@ -792,6 +800,55 @@ class TipsView(QWidget):
         root.addStretch()
 
 
+class _UpdateBridge(QObject):
+    """Thread-safe signal bridge from the background update worker to MainWindow."""
+
+    update_ready = Signal(object)
+
+
+class UpdatingView(QWidget):
+    """Calm full-page notice shown briefly while applying an automatic update."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(40, 60, 40, 40)
+        root.setSpacing(20)
+        root.addStretch()
+
+        card = Panel()
+        card_layout = QVBoxLayout(card)
+        card_layout.setContentsMargins(32, 32, 32, 32)
+        card_layout.setSpacing(16)
+
+        self.title = QLabel("Updating Senior Fit Daily")
+        self.title.setObjectName("celebrateTitle")
+        self.title.setAlignment(Qt.AlignCenter)
+        self.title.setWordWrap(True)
+        card_layout.addWidget(self.title)
+
+        self.message = QLabel(
+            "Installing the newest version. The app will reopen in a moment."
+        )
+        self.message.setObjectName("instruction")
+        self.message.setAlignment(Qt.AlignCenter)
+        self.message.setWordWrap(True)
+        card_layout.addWidget(self.message)
+
+        bar = QProgressBar()
+        bar.setRange(0, 0)
+        bar.setTextVisible(False)
+        card_layout.addWidget(bar)
+
+        root.addWidget(card)
+        root.addStretch()
+
+    def set_version(self, version: str) -> None:
+        self.message.setText(
+            f"Installing version {version}. The app will reopen in a moment."
+        )
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -807,9 +864,9 @@ class MainWindow(QMainWindow):
         outer.setSpacing(16)
 
         # Sidebar
-        side = Panel()
-        side.setFixedWidth(210)
-        side_layout = QVBoxLayout(side)
+        self.side = Panel()
+        self.side.setFixedWidth(210)
+        side_layout = QVBoxLayout(self.side)
         side_layout.setContentsMargins(14, 18, 14, 18)
         side_layout.setSpacing(6)
 
@@ -842,7 +899,11 @@ class MainWindow(QMainWindow):
         self.sound_box.setChecked(get_sound_enabled())
         self.sound_box.toggled.connect(self._toggle_sound)
         side_layout.addWidget(self.sound_box)
-        outer.addWidget(side)
+
+        self.version_label = QLabel(f"Version {APP_VERSION}")
+        self.version_label.setObjectName("muted")
+        side_layout.addWidget(self.version_label)
+        outer.addWidget(self.side)
 
         # Main stack
         self.stack = QStackedWidget()
@@ -863,10 +924,12 @@ class MainWindow(QMainWindow):
 
         self.week_view = WeekView()
         self.tips_view = TipsView()
+        self.updating_view = UpdatingView()
 
         self.stack.addWidget(self.home_stack)
         self.stack.addWidget(self._wrap_scroll(self.week_view))
         self.stack.addWidget(self._wrap_scroll(self.tips_view))
+        self.stack.addWidget(self._wrap_scroll(self.updating_view))
 
         self.nav_today.clicked.connect(lambda: self._show_page(0))
         self.nav_week.clicked.connect(lambda: self._show_page(1))
@@ -884,6 +947,12 @@ class MainWindow(QMainWindow):
         self._clock_timer.timeout.connect(self._update_clock)
         self._clock_timer.start()
         self._update_clock()
+
+        self._pending_update: StagedUpdate | None = None
+        self._update_install_launched = False
+        self._update_bridge = _UpdateBridge(self)
+        self._update_bridge.update_ready.connect(self._on_update_ready)
+        QTimer.singleShot(1_500, self._start_update_check)
 
         self._show_page(0)
         self.refresh_all()
@@ -912,15 +981,18 @@ class MainWindow(QMainWindow):
             btn.style().unpolish(btn)
             btn.style().polish(btn)
 
-    def _confirm_leave_active_session(self) -> bool:
-        if self.session_view is None:
-            return True
-        in_session_page = (
-            self.stack.currentIndex() == 0
+    def _is_session_active(self) -> bool:
+        return (
+            self.session_view is not None
+            and self.stack.currentIndex() == 0
             and self.session_scroll is not None
             and self.home_stack.currentWidget() is self.session_scroll
         )
-        if in_session_page and self.session_view.is_running():
+
+    def _confirm_leave_active_session(self) -> bool:
+        if self.session_view is None:
+            return True
+        if self._is_session_active() and self.session_view.is_running():
             answer = QMessageBox.question(
                 self,
                 "Leave current session?",
@@ -1062,6 +1134,51 @@ class MainWindow(QMainWindow):
         )
         self.home_stack.setCurrentIndex(2)
         self.refresh_all()
+
+    def _start_update_check(self) -> None:
+        def _worker() -> None:
+            staged = check_and_stage_update()
+            if staged is not None:
+                self._update_bridge.update_ready.emit(staged)
+
+        threading.Thread(target=_worker, name="senior-fit-updater", daemon=True).start()
+
+    def _on_update_ready(self, staged: StagedUpdate) -> None:
+        self._pending_update = staged
+        if self._is_session_active():
+            log_updater(
+                f"Update {staged.tag_name} ready; deferring install until app closes"
+            )
+            return
+        self.side.setEnabled(False)
+        self.updating_view.set_version(staged.version)
+        self.stack.setCurrentIndex(3)
+        QTimer.singleShot(1_500, self._apply_update_and_restart)
+
+    def _apply_update_and_restart(self) -> None:
+        if self._pending_update is None or self._update_install_launched:
+            return
+        self._update_install_launched = True
+        try:
+            launch_install_helper(self._pending_update, relaunch=True)
+        except Exception as exc:
+            log_updater(f"Failed to launch update helper: {exc}")
+            self._update_install_launched = False
+            self.side.setEnabled(True)
+            self._show_page(0)
+            return
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()
+
+    def closeEvent(self, event) -> None:
+        if self._pending_update is not None and not self._update_install_launched:
+            self._update_install_launched = True
+            try:
+                launch_install_helper(self._pending_update, relaunch=False)
+            except Exception as exc:
+                log_updater(f"Failed to launch update helper on quit: {exc}")
+        super().closeEvent(event)
 
 
 def app_asset_path(filename: str) -> Path | None:
