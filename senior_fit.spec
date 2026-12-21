@@ -1,10 +1,15 @@
 # PyInstaller spec file for the macOS build of Senior Fit Daily.
 # Build this on the Mac that will produce the application bundle.
 
+import sys
 from pathlib import Path
 
-APP_NAME = "Senior Fit Daily"
 PROJECT_DIR = Path(SPECPATH).resolve()
+if str(PROJECT_DIR) not in sys.path:
+    sys.path.insert(0, str(PROJECT_DIR))
+
+from assets.version import APP_NAME, APP_VERSION
+
 ASSETS_DIR = PROJECT_DIR / "assets"
 ICON_FILE = ASSETS_DIR / "senior_fit.icns"
 
@@ -76,7 +81,7 @@ app = BUNDLE(
     name=f"{APP_NAME}.app",
     icon=str(ICON_FILE),
     bundle_identifier="com.seniorfit.daily",
-    version="1.0.0",
+    version=APP_VERSION,
     info_plist={
         "CFBundleDisplayName": APP_NAME,
         "CFBundleName": APP_NAME,

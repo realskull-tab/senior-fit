@@ -85,6 +85,27 @@ in Terminal:
 Copy the complete Terminal output when asking for help. This is much more useful
 than the macOS crash dialog alone.
 
+## 6. Publish a GitHub Release for the auto-updater
+
+Senior Fit Daily automatically checks `realskull-tab/senior-fit` GitHub Releases
+on every launch when running as a packaged `.app` bundle. If a newer version is
+available, it downloads the `.zip` in the background, replaces the `.app` bundle
+safely, and relaunches (or installs on quit if a workout is already active).
+
+1. Bump `APP_VERSION` in `assets/version.py` (shared by both `main.py` and
+   `senior_fit.spec`) and commit your changes.
+2. Make sure `realskull-tab/senior-fit` is **public** on GitHub so the app can
+   fetch `/releases/latest` without a token.
+3. Run the release script from your build Mac:
+
+```bash
+./scripts/release_macos.sh
+```
+
+Use `./scripts/release_macos.sh --dry-run` to build, verify `lipo -archs`, and
+create `dist/Senior-Fit-Daily-v<VERSION>-macOS-universal2.zip` without
+publishing yet.
+
 ## Important notes
 
 - This is a compatibility-targeted build configuration, not a guarantee that
@@ -94,3 +115,5 @@ than the macOS crash dialog alone.
 - The app still needs proper Developer ID signing and notarization for smooth
   Gatekeeper distribution. Removing quarantine is not code signing.
 - All six WAV effects, the PNG window logo, and the ICNS app icon are bundled.
+- Auto-updater diagnostics are written to `~/.local/share/senior_fit/updater.log`.
+
