@@ -1,0 +1,5 @@
+# PySide6 6.6.3 ships macOS 11.0+ universal2 wheels (Intel + Apple Silicon).
+# Keep this pinned: newer Qt releases require newer macOS versions and can
+# prevent the app from launching on Big Sur (11).
+PySide6==6.6.3
+PyInstaller>=6.6,<7

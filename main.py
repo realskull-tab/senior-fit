@@ -1,0 +1,960 @@
+#!/usr/bin/env python3
+"""Senior Fit Daily — gentle daily fitness for adults around 70."""
+
+from __future__ import annotations
+
+import sys
+from datetime import date, datetime, timedelta
+from pathlib import Path
+
+from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtGui import QIcon
+from PySide6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QListWidget,
+    QListWidgetItem,
+    QMainWindow,
+    QMessageBox,
+    QProgressBar,
+    QPushButton,
+    QScrollArea,
+    QSizePolicy,
+    QStackedWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+from program_data import (
+    CATEGORY_COLORS,
+    HYDRATION_CUES,
+    SAFETY_TIPS,
+    DayProgram,
+    Exercise,
+    program_for_weekday,
+    total_active_seconds,
+)
+from storage import (
+    get_day_state,
+    get_large_text,
+    get_note,
+    mark_day_finished,
+    mark_exercise_done,
+    save_note,
+    set_large_text,
+    streak_count,
+    today_key,
+    week_completion_map,
+)
+from styles import build_stylesheet
+import sounds
+
+
+WEEKDAY_NAMES = (
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+    "Sunday",
+)
+
+
+def format_duration(seconds: int) -> str:
+    m, s = divmod(max(0, seconds), 60)
+    return f"{m:02d}:{s:02d}"
+
+
+def minutes_label(seconds: int) -> str:
+    mins = max(1, round(seconds / 60))
+    return f"~{mins} min"
+
+
+class Panel(QFrame):
+    def __init__(self, object_name: str = "panel", parent=None):
+        super().__init__(parent)
+        self.setObjectName(object_name)
+
+
+class CompletionView(QWidget):
+    """Celebration screen after a workout with journaling."""
+
+    done = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(40, 40, 40, 40)
+        root.setSpacing(24)
+
+        self.celebrate = QLabel("Session Complete!")
+        self.celebrate.setObjectName("heroTitle")
+        self.celebrate.setStyleSheet("color: #145A4A; font-size: 36px;")
+        self.celebrate.setAlignment(Qt.AlignCenter)
+        root.addWidget(self.celebrate)
+
+        stats_box = Panel()
+        stats_layout = QHBoxLayout(stats_box)
+        stats_layout.setContentsMargins(20, 20, 20, 20)
+        
+        self.stat_moves = QLabel()
+        self.stat_moves.setObjectName("statValue")
+        self.stat_moves.setAlignment(Qt.AlignCenter)
+        
+        self.stat_time = QLabel()
+        self.stat_time.setObjectName("statValue")
+        self.stat_time.setAlignment(Qt.AlignCenter)
+
+        self.stat_streak = QLabel()
+        self.stat_streak.setObjectName("statValue")
+        self.stat_streak.setAlignment(Qt.AlignCenter)
+
+        for w, lab in [
+            (self.stat_moves, "Movements"),
+            (self.stat_time, "Time"),
+            (self.stat_streak, "Streak"),
+        ]:
+            col = QVBoxLayout()
+            col.addWidget(w)
+            caption = QLabel(lab)
+            caption.setObjectName("statLabel")
+            caption.setAlignment(Qt.AlignCenter)
+            col.addWidget(caption)
+            stats_layout.addLayout(col, 1)
+        
+        root.addWidget(stats_box)
+
+        journal_label = QLabel("Workout Journal")
+        journal_label.setObjectName("headline")
+        root.addWidget(journal_label)
+
+        sub = QLabel("How did you feel? Any stiffness or successes?")
+        sub.setObjectName("subhead")
+        root.addWidget(sub)
+
+        from PySide6.QtWidgets import QTextEdit
+        self.note_edit = QTextEdit()
+        self.note_edit.setPlaceholderText("Today I felt...")
+        self.note_edit.setMinimumHeight(120)
+        root.addWidget(self.note_edit)
+
+        root.addStretch()
+
+        self.finish_btn = QPushButton("Save & Finish")
+        self.finish_btn.clicked.connect(self._on_finish)
+        root.addWidget(self.finish_btn, 0, Qt.AlignCenter)
+
+    def set_stats(self, moves_done: int, total_moves: int, seconds: int, streak: int) -> None:
+        self.stat_moves.setText(f"{moves_done}/{total_moves}")
+        self.stat_time.setText(minutes_label(seconds))
+        self.stat_streak.setText(str(streak))
+        self.note_edit.setPlainText(get_note(today_key()))
+
+    def _on_finish(self) -> None:
+        save_note(today_key(), self.note_edit.toPlainText())
+        self.done.emit()
+
+
+class ExerciseSession(QWidget):
+    """Guided timer session for warm-up, exercises, and cool-down."""
+
+    finished = Signal()
+    closed = Signal()
+
+    def __init__(self, program: DayProgram, parent=None):
+        super().__init__(parent)
+        self.program = program
+        self._steps: list[tuple[str, str, int, str, int | None]] = []
+        # (phase_label, title, seconds, detail, exercise_index or None)
+        self._steps.append(
+            (
+                "Warm-up",
+                "Gentle Warm-Up",
+                program.warm_up_sec,
+                "March seated, roll shoulders, and breathe easily. "
+                "Wake the body before the main work.",
+                None,
+            )
+        )
+        for i, ex in enumerate(program.exercises):
+            self._steps.append(
+                (ex.category.title(), ex.name, ex.duration_sec, ex.how_to, i)
+            )
+        self._steps.append(
+            (
+                "Cool-down",
+                "Cool Down & Breathe",
+                program.cool_down_sec,
+                "Slow your pace. Soft neck rolls and easy breathing. "
+                "Sip water when you finish.",
+                None,
+            )
+        )
+
+        self._index = 0
+        self._remaining = self._steps[0][2]
+        self._running = False
+
+        self._timer = QTimer(self)
+        self._timer.setInterval(1000)
+        self._timer.timeout.connect(self._tick)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(24, 24, 24, 24)
+        root.setSpacing(16)
+
+        top = QHBoxLayout()
+        self.phase_label = QLabel()
+        self.phase_label.setObjectName("muted")
+        self.step_label = QLabel()
+        self.step_label.setObjectName("muted")
+        top.addWidget(self.phase_label)
+        top.addStretch()
+        top.addWidget(self.step_label)
+        root.addLayout(top)
+
+        self.title = QLabel()
+        self.title.setObjectName("exerciseTitle")
+        self.title.setWordWrap(True)
+        root.addWidget(self.title)
+
+        self.timer_display = QLabel()
+        self.timer_display.setObjectName("timerDisplay")
+        self.timer_display.setAlignment(Qt.AlignCenter)
+        root.addWidget(self.timer_display)
+
+        self.progress = QProgressBar()
+        self.progress.setTextVisible(False)
+        root.addWidget(self.progress)
+
+        instr_panel = Panel()
+        instr_layout = QVBoxLayout(instr_panel)
+        instr_layout.setContentsMargins(18, 16, 18, 16)
+        self.instruction = QLabel()
+        self.instruction.setObjectName("instruction")
+        self.instruction.setWordWrap(True)
+        instr_layout.addWidget(self.instruction)
+        root.addWidget(instr_panel)
+
+        root.addStretch()
+
+        controls = QHBoxLayout()
+        controls.setSpacing(10)
+
+        self.back_btn = QPushButton("← Back")
+        self.back_btn.setObjectName("secondary")
+        self.back_btn.clicked.connect(self._go_back)
+
+        self.prev_btn = QPushButton("Previous")
+        self.prev_btn.setObjectName("secondary")
+        self.prev_btn.clicked.connect(self._prev_step)
+
+        self.toggle_btn = QPushButton("Start")
+        self.toggle_btn.clicked.connect(self._toggle)
+
+        self.next_btn = QPushButton("Next →")
+        self.next_btn.clicked.connect(self._next_step)
+
+        self.skip_btn = QPushButton("Skip")
+        self.skip_btn.setObjectName("secondary")
+        self.skip_btn.clicked.connect(self._skip)
+
+        controls.addWidget(self.back_btn)
+        controls.addWidget(self.prev_btn)
+        controls.addStretch()
+        controls.addWidget(self.skip_btn)
+        controls.addWidget(self.toggle_btn)
+        controls.addWidget(self.next_btn)
+        root.addLayout(controls)
+
+        self._refresh()
+
+    def _refresh(self) -> None:
+        phase, title, total, detail, _ex_i = self._steps[self._index]
+        self.phase_label.setText(phase.upper())
+        self.step_label.setText(f"Step {self._index + 1} of {len(self._steps)}")
+        self.title.setText(title)
+        self.instruction.setText(detail)
+        self.timer_display.setText(format_duration(self._remaining))
+        self.progress.setMaximum(total)
+        self.progress.setValue(total - self._remaining)
+        self.prev_btn.setEnabled(self._index > 0)
+        self.next_btn.setText(
+            "Finish" if self._index == len(self._steps) - 1 else "Next →"
+        )
+        self.toggle_btn.setText("Pause" if self._running else "Start")
+
+    def _toggle(self) -> None:
+        if self._running:
+            self._timer.stop()
+            self._running = False
+            sounds.play_pause()
+        else:
+            self._timer.start()
+            self._running = True
+            sounds.play_start()
+        self._refresh()
+
+    def _tick(self) -> None:
+        if self._remaining <= 0:
+            self._complete_current_and_advance()
+            return
+        self._remaining -= 1
+        self._refresh()
+        if self._remaining <= 0:
+            self._complete_current_and_advance()
+
+    def _mark_current_exercise(self) -> None:
+        _, _, _, _, ex_i = self._steps[self._index]
+        if ex_i is not None:
+            mark_exercise_done(today_key(), ex_i, True)
+
+    def _complete_current_and_advance(self) -> None:
+        sounds.play_timer_done()
+        self._mark_current_exercise()
+        if self._index >= len(self._steps) - 1:
+            self._timer.stop()
+            self._running = False
+            mark_day_finished(today_key(), True)
+            self.finished.emit()
+            return
+        self._index += 1
+        self._remaining = self._steps[self._index][2]
+        self._refresh()
+
+    def _next_step(self) -> None:
+        sounds.play_step()
+        self._mark_current_exercise()
+        if self._index >= len(self._steps) - 1:
+            self._timer.stop()
+            self._running = False
+            mark_day_finished(today_key(), True)
+            self.finished.emit()
+            return
+        self._index += 1
+        self._remaining = self._steps[self._index][2]
+        self._refresh()
+
+    def _prev_step(self) -> None:
+        if self._index <= 0:
+            return
+        sounds.play_step()
+        self._index -= 1
+        self._remaining = self._steps[self._index][2]
+        self._refresh()
+
+    def _skip(self) -> None:
+        self._next_step()
+
+    def _go_back(self) -> None:
+        self._timer.stop()
+        self._running = False
+        self.closed.emit()
+
+
+class TodayView(QWidget):
+    start_requested = Signal()
+    open_exercise = Signal(int)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.program: DayProgram | None = None
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(16)
+
+        self.hero = Panel("heroPanel")
+        hero_layout = QVBoxLayout(self.hero)
+        hero_layout.setContentsMargins(24, 22, 24, 22)
+        hero_layout.setSpacing(10)
+
+        self.date_chip = QLabel()
+        self.date_chip.setObjectName("heroChip")
+        self.date_chip.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Preferred)
+
+        self.hero_title = QLabel()
+        self.hero_title.setObjectName("heroTitle")
+        self.hero_title.setWordWrap(True)
+
+        self.hero_sub = QLabel()
+        self.hero_sub.setObjectName("heroSub")
+        self.hero_sub.setWordWrap(True)
+
+        hero_btns = QHBoxLayout()
+        self.start_btn = QPushButton("Start Today's Session")
+        self.start_btn.setObjectName("ghost")
+        self.start_btn.clicked.connect(self.start_requested.emit)
+        self.done_btn = QPushButton("Mark Day Complete")
+        self.done_btn.setObjectName("ghost")
+        self.done_btn.clicked.connect(self._mark_complete)
+        hero_btns.addWidget(self.start_btn)
+        hero_btns.addWidget(self.done_btn)
+        hero_btns.addStretch()
+
+        hero_layout.addWidget(self.date_chip, 0, Qt.AlignLeft)
+        hero_layout.addWidget(self.hero_title)
+        hero_layout.addWidget(self.hero_sub)
+        hero_layout.addSpacing(6)
+        hero_layout.addLayout(hero_btns)
+        root.addWidget(self.hero)
+
+        stats = QHBoxLayout()
+        stats.setSpacing(12)
+        self.stat_duration = self._make_stat("Duration")
+        self.stat_moves = self._make_stat("Movements")
+        self.stat_streak = self._make_stat("Day streak")
+        self.stat_progress = self._make_stat("Today")
+        for w in (
+            self.stat_duration[0],
+            self.stat_moves[0],
+            self.stat_streak[0],
+            self.stat_progress[0],
+        ):
+            stats.addWidget(w)
+        root.addLayout(stats)
+
+        self.day_progress = QProgressBar()
+        self.day_progress.setFormat("%p% of today's moves done")
+        root.addWidget(self.day_progress)
+
+        list_header = QLabel("Today's movements")
+        list_header.setObjectName("headline")
+        root.addWidget(list_header)
+
+        self.list = QListWidget()
+        self.list.itemClicked.connect(self._on_item)
+        root.addWidget(self.list, 1)
+
+        tip = Panel()
+        tip_layout = QVBoxLayout(tip)
+        tip_layout.setContentsMargins(16, 12, 16, 12)
+        tip_title = QLabel("Safety first")
+        tip_title.setObjectName("headline")
+        self.tip_body = QLabel(SAFETY_TIPS[0])
+        self.tip_body.setObjectName("subhead")
+        self.tip_body.setWordWrap(True)
+        tip_layout.addWidget(tip_title)
+        tip_layout.addWidget(self.tip_body)
+        root.addWidget(tip)
+
+        # Rotate safety tip daily
+        tip_index = date.today().toordinal() % len(SAFETY_TIPS)
+        self.tip_body.setText(SAFETY_TIPS[tip_index])
+
+    def _make_stat(self, label: str) -> tuple[QFrame, QLabel]:
+        frame = Panel()
+        layout = QVBoxLayout(frame)
+        layout.setContentsMargins(14, 12, 14, 12)
+        layout.setSpacing(2)
+        value = QLabel("—")
+        value.setObjectName("statValue")
+        caption = QLabel(label)
+        caption.setObjectName("statLabel")
+        layout.addWidget(value)
+        layout.addWidget(caption)
+        return frame, value
+
+    def refresh(self) -> None:
+        today = date.today()
+        weekday = today.weekday()
+        self.program = program_for_weekday(weekday)
+        total_sec = total_active_seconds(self.program)
+        state = get_day_state(today_key())
+        done_map = state.get("exercises", {})
+        done_count = sum(
+            1
+            for i in range(len(self.program.exercises))
+            if done_map.get(str(i))
+        )
+        total = len(self.program.exercises)
+        pct = int(100 * done_count / total) if total else 0
+
+        self.date_chip.setText(
+            f"{WEEKDAY_NAMES[weekday]}  ·  {today.strftime('%B %d, %Y')}"
+        )
+        self.hero_title.setText(self.program.title)
+        self.hero_sub.setText(
+            f"{self.program.focus} focus — {self.program.summary}"
+        )
+        self.stat_duration[1].setText(minutes_label(total_sec))
+        self.stat_moves[1].setText(str(total))
+        self.stat_streak[1].setText(str(streak_count()))
+        self.stat_progress[1].setText(f"{done_count}/{total}")
+        self.day_progress.setValue(pct)
+
+        if state.get("finished"):
+            self.done_btn.setText("Day Complete ✓")
+            self.done_btn.setEnabled(False)
+        else:
+            self.done_btn.setText("Mark Day Complete")
+            self.done_btn.setEnabled(True)
+
+        self.list.clear()
+        for i, ex in enumerate(self.program.exercises):
+            done = bool(done_map.get(str(i)))
+            mark = "✓  " if done else "○  "
+            item = QListWidgetItem(
+                f"{mark}{ex.name}\n     {ex.reps}  ·  {ex.category.title()}"
+            )
+            item.setData(Qt.UserRole, i)
+            self.list.addItem(item)
+
+    def _on_item(self, item: QListWidgetItem) -> None:
+        idx = item.data(Qt.UserRole)
+        if idx is not None:
+            self.open_exercise.emit(int(idx))
+
+    def _mark_complete(self) -> None:
+        if not self.program:
+            return
+        for i in range(len(self.program.exercises)):
+            mark_exercise_done(today_key(), i, True)
+        mark_day_finished(today_key(), True)
+        sounds.play_complete()
+        self.refresh()
+
+
+class DetailView(QWidget):
+    back = Signal()
+    toggled = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._index = 0
+        self._exercise: Exercise | None = None
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(14)
+
+        self.back_btn = QPushButton("← Back to today")
+        self.back_btn.setObjectName("secondary")
+        self.back_btn.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Preferred)
+        self.back_btn.clicked.connect(self.back.emit)
+        root.addWidget(self.back_btn, 0, Qt.AlignLeft)
+
+        self.category = QLabel()
+        self.category.setObjectName("muted")
+        root.addWidget(self.category)
+
+        self.title = QLabel()
+        self.title.setObjectName("exerciseTitle")
+        self.title.setWordWrap(True)
+        root.addWidget(self.title)
+
+        self.reps = QLabel()
+        self.reps.setObjectName("subhead")
+        root.addWidget(self.reps)
+
+        how = Panel()
+        how_layout = QVBoxLayout(how)
+        how_layout.setContentsMargins(18, 16, 18, 16)
+        how_title = QLabel("How to")
+        how_title.setObjectName("headline")
+        self.how_body = QLabel()
+        self.how_body.setObjectName("instruction")
+        self.how_body.setWordWrap(True)
+        tip_title = QLabel("Tip")
+        tip_title.setObjectName("headline")
+        self.tip_body = QLabel()
+        self.tip_body.setObjectName("subhead")
+        self.tip_body.setWordWrap(True)
+        how_layout.addWidget(how_title)
+        how_layout.addWidget(self.how_body)
+        how_layout.addSpacing(8)
+        how_layout.addWidget(tip_title)
+        how_layout.addWidget(self.tip_body)
+        root.addWidget(how)
+
+        self.done_box = QCheckBox("I've completed this movement")
+        self.done_box.toggled.connect(self._on_toggle)
+        root.addWidget(self.done_box)
+        root.addStretch()
+
+    def show_exercise(self, index: int, exercise: Exercise) -> None:
+        self._index = index
+        self._exercise = exercise
+        color = CATEGORY_COLORS.get(exercise.category, "#145A4A")
+        cat_size = 17 if get_large_text() else 13
+        self.category.setText(exercise.category.upper())
+        self.category.setStyleSheet(
+            f"color: {color}; font-weight: 700; font-size: {cat_size}px;"
+        )
+        self.title.setText(exercise.name)
+        self.reps.setText(
+            f"{exercise.reps}  ·  about {format_duration(exercise.duration_sec)}"
+        )
+        self.how_body.setText(exercise.how_to)
+        self.tip_body.setText(exercise.tip)
+        state = get_day_state(today_key())
+        done = bool(state.get("exercises", {}).get(str(index)))
+        self.done_box.blockSignals(True)
+        self.done_box.setChecked(done)
+        self.done_box.blockSignals(False)
+
+    def _on_toggle(self, checked: bool) -> None:
+        mark_exercise_done(today_key(), self._index, checked)
+        if checked:
+            sounds.play_check()
+        else:
+            sounds.play_step()
+        self.toggled.emit()
+
+
+class WeekView(QWidget):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(12)
+
+        title = QLabel("This week's plan")
+        title.setObjectName("headline")
+        sub = QLabel("A gentle rotation so every day has a clear purpose.")
+        sub.setObjectName("subhead")
+        root.addWidget(title)
+        root.addWidget(sub)
+
+        self.cards_host = QVBoxLayout()
+        self.cards_host.setSpacing(10)
+        root.addLayout(self.cards_host)
+        root.addStretch()
+
+    def refresh(self) -> None:
+        while self.cards_host.count():
+            item = self.cards_host.takeAt(0)
+            w = item.widget()
+            if w:
+                w.deleteLater()
+
+        today = date.today()
+        monday = today - timedelta(days=today.weekday())
+        keys = [(monday + timedelta(days=i)).isoformat() for i in range(7)]
+        done_map = week_completion_map(keys)
+
+        for i in range(7):
+            day = monday + timedelta(days=i)
+            program = program_for_weekday(i)
+            card = Panel()
+            layout = QHBoxLayout(card)
+            layout.setContentsMargins(16, 14, 16, 14)
+
+            left = QVBoxLayout()
+            day_name = QLabel(WEEKDAY_NAMES[i])
+            day_name.setObjectName("headline")
+            if day == today:
+                day_name.setText(f"{WEEKDAY_NAMES[i]}  ·  Today")
+            focus = QLabel(f"{program.title} — {program.focus}")
+            focus.setObjectName("subhead")
+            focus.setWordWrap(True)
+            left.addWidget(day_name)
+            left.addWidget(focus)
+
+            status = QLabel("Done ✓" if done_map.get(day.isoformat()) else "Planned")
+            status.setObjectName("muted")
+            status.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+
+            layout.addLayout(left, 1)
+            layout.addWidget(status)
+            self.cards_host.addWidget(card)
+
+
+class TipsView(QWidget):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(14)
+
+        title = QLabel("Stay safe & steady")
+        title.setObjectName("headline")
+        sub = QLabel(
+            "General wellness guidance for adults around 70. "
+            "It is not a medical prescription — ask your clinician when unsure."
+        )
+        sub.setObjectName("subhead")
+        sub.setWordWrap(True)
+        root.addWidget(title)
+        root.addWidget(sub)
+
+        for tip in SAFETY_TIPS:
+            card = Panel()
+            lay = QVBoxLayout(card)
+            lay.setContentsMargins(16, 12, 16, 12)
+            label = QLabel(f"•  {tip}")
+            label.setWordWrap(True)
+            label.setObjectName("instruction")
+            lay.addWidget(label)
+            root.addWidget(card)
+
+        hydro = Panel()
+        h_layout = QVBoxLayout(hydro)
+        h_layout.setContentsMargins(16, 14, 16, 14)
+        h_title = QLabel("Hydration cues")
+        h_title.setObjectName("headline")
+        h_layout.addWidget(h_title)
+        for cue in HYDRATION_CUES:
+            c = QLabel(f"•  {cue}")
+            c.setObjectName("subhead")
+            h_layout.addWidget(c)
+        root.addWidget(hydro)
+        root.addStretch()
+
+
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("Senior Fit Daily")
+        self.resize(980, 720)
+        self.setMinimumSize(820, 600)
+
+        central = QWidget()
+        central.setObjectName("central")
+        self.setCentralWidget(central)
+        outer = QHBoxLayout(central)
+        outer.setContentsMargins(18, 18, 18, 18)
+        outer.setSpacing(16)
+
+        # Sidebar
+        side = Panel()
+        side.setFixedWidth(210)
+        side_layout = QVBoxLayout(side)
+        side_layout.setContentsMargins(14, 18, 14, 18)
+        side_layout.setSpacing(6)
+
+        brand = QLabel("Senior Fit")
+        brand.setObjectName("brand")
+        tag = QLabel("Daily · Age 70+")
+        tag.setObjectName("muted")
+        side_layout.addWidget(brand)
+        side_layout.addWidget(tag)
+        side_layout.addSpacing(18)
+
+        self.nav_today = self._nav("Today")
+        self.nav_week = self._nav("Week plan")
+        self.nav_tips = self._nav("Safety tips")
+        for btn in (self.nav_today, self.nav_week, self.nav_tips):
+            side_layout.addWidget(btn)
+        side_layout.addStretch()
+
+        self.clock = QLabel()
+        self.clock.setObjectName("muted")
+        self.clock.setWordWrap(True)
+        side_layout.addWidget(self.clock)
+
+        self.large_text_box = QCheckBox("Large text")
+        self.large_text_box.setChecked(get_large_text())
+        self.large_text_box.toggled.connect(self._toggle_large_text)
+        side_layout.addWidget(self.large_text_box)
+        outer.addWidget(side)
+
+        # Main stack
+        self.stack = QStackedWidget()
+        outer.addWidget(self.stack, 1)
+
+        # Page: home (scrollable today + detail + session nested)
+        self.home_stack = QStackedWidget()
+
+        today_scroll = QScrollArea()
+        today_scroll.setWidgetResizable(True)
+        today_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.today_view = TodayView()
+        today_wrap = QWidget()
+        today_wrap_layout = QVBoxLayout(today_wrap)
+        today_wrap_layout.setContentsMargins(4, 0, 8, 0)
+        today_wrap_layout.addWidget(self.today_view)
+        today_scroll.setWidget(today_wrap)
+
+        self.detail_view = DetailView()
+        self.completion_view = CompletionView()
+        self.session_view = None  # created on demand
+
+        self.home_stack.addWidget(today_scroll)  # 0
+        self.home_stack.addWidget(self.detail_view)  # 1
+        self.home_stack.addWidget(self.completion_view)  # 2
+
+        week_scroll = QScrollArea()
+        week_scroll.setWidgetResizable(True)
+        week_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.week_view = WeekView()
+        week_wrap = QWidget()
+        wl = QVBoxLayout(week_wrap)
+        wl.setContentsMargins(4, 0, 8, 0)
+        wl.addWidget(self.week_view)
+        week_scroll.setWidget(week_wrap)
+
+        tips_scroll = QScrollArea()
+        tips_scroll.setWidgetResizable(True)
+        tips_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.tips_view = TipsView()
+        tips_wrap = QWidget()
+        tl = QVBoxLayout(tips_wrap)
+        tl.setContentsMargins(4, 0, 8, 0)
+        tl.addWidget(self.tips_view)
+        tips_scroll.setWidget(tips_wrap)
+
+        self.stack.addWidget(self.home_stack)
+        self.stack.addWidget(week_scroll)
+        self.stack.addWidget(tips_scroll)
+
+        self.nav_today.clicked.connect(lambda: self._show_page(0))
+        self.nav_week.clicked.connect(lambda: self._show_page(1))
+        self.nav_tips.clicked.connect(lambda: self._show_page(2))
+
+        self.today_view.start_requested.connect(self._start_session)
+        self.today_view.open_exercise.connect(self._open_detail)
+        self.detail_view.back.connect(self._back_to_today)
+        self.detail_view.toggled.connect(self.today_view.refresh)
+        self.completion_view.done.connect(self._back_to_today)
+
+        self._clock_timer = QTimer(self)
+        self._clock_timer.setInterval(30_000)
+        self._clock_timer.timeout.connect(self._update_clock)
+        self._clock_timer.start()
+        self._update_clock()
+
+        self._show_page(0)
+        self.refresh_all()
+
+    def _nav(self, text: str) -> QPushButton:
+        btn = QPushButton(text)
+        btn.setObjectName("navBtn")
+        btn.setCursor(Qt.PointingHandCursor)
+        btn.setProperty("active", False)
+        return btn
+
+    def _set_nav_active(self, active: QPushButton) -> None:
+        for btn in (self.nav_today, self.nav_week, self.nav_tips):
+            btn.setProperty("active", btn is active)
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
+
+    def _show_page(self, index: int) -> None:
+        if self.stack.currentIndex() != index:
+            sounds.play_step()
+        self.stack.setCurrentIndex(index)
+        mapping = {0: self.nav_today, 1: self.nav_week, 2: self.nav_tips}
+        self._set_nav_active(mapping[index])
+        if index == 0:
+            self.home_stack.setCurrentIndex(0)
+            self.today_view.refresh()
+        elif index == 1:
+            self.week_view.refresh()
+
+    def _update_clock(self) -> None:
+        now = datetime.now()
+        self.clock.setText(
+            now.strftime("%I:%M %p").lstrip("0")
+            + "\n"
+            + now.strftime("%A")
+        )
+
+    def _toggle_large_text(self, enabled: bool) -> None:
+        set_large_text(enabled)
+        sounds.play_check() if enabled else sounds.play_step()
+        app = QApplication.instance()
+        if app is not None:
+            app.setStyleSheet(build_stylesheet(enabled))
+        # Refresh detail category font if that page is open.
+        if (
+            self.home_stack.currentIndex() == 1
+            and self.detail_view._exercise is not None
+        ):
+            self.detail_view.show_exercise(
+                self.detail_view._index, self.detail_view._exercise
+            )
+
+    def refresh_all(self) -> None:
+        self.today_view.refresh()
+        self.week_view.refresh()
+
+    def _open_detail(self, index: int) -> None:
+        program = program_for_weekday(date.today().weekday())
+        sounds.play_step()
+        self.detail_view.show_exercise(index, program.exercises[index])
+        self.home_stack.setCurrentIndex(1)
+
+    def _back_to_today(self) -> None:
+        sounds.play_step()
+        self.today_view.refresh()
+        self.home_stack.setCurrentIndex(0)
+
+    def _start_session(self) -> None:
+        program = program_for_weekday(date.today().weekday())
+        # Remove old session widget if present
+        if self.session_view is not None:
+            self.home_stack.removeWidget(self.session_view)
+            self.session_view.deleteLater()
+
+        sounds.play_start()
+        self.session_view = ExerciseSession(program)
+        self.session_view.closed.connect(self._back_to_today)
+        self.session_view.finished.connect(self._session_finished)
+        self.home_stack.addWidget(self.session_view)
+        self.home_stack.setCurrentWidget(self.session_view)
+
+    def _session_finished(self) -> None:
+        sounds.play_complete()
+        program = program_for_weekday(date.today().weekday())
+        total_sec = total_active_seconds(program)
+        total_moves = len(program.exercises)
+        
+        state = get_day_state(today_key())
+        done_count = sum(
+            1 for i in range(total_moves) 
+            if state.get("exercises", {}).get(str(i))
+        )
+        streak = streak_count()
+
+        self.completion_view.set_stats(done_count, total_moves, total_sec, streak)
+        self.home_stack.setCurrentIndex(2)
+        self.refresh_all()
+
+
+def app_asset_path(filename: str) -> Path | None:
+    """Find an asset in source mode or inside a PyInstaller macOS app bundle."""
+    module_dir = Path(__file__).resolve().parent
+    frozen_dir = Path(getattr(sys, "_MEIPASS", module_dir)).resolve()
+
+    candidates = (
+        frozen_dir / "assets" / filename,
+        module_dir / "assets" / filename,
+        frozen_dir.parent / "Resources" / "assets" / filename,
+        module_dir.parent / "Resources" / "assets" / filename,
+    )
+
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def make_app_icon() -> QIcon:
+    """Load the app's real logo instead of drawing a temporary SF placeholder."""
+    logo_path = app_asset_path("senior_fit_logo.png")
+    return QIcon(str(logo_path)) if logo_path else QIcon()
+
+
+def main() -> int:
+    QApplication.setHighDpiScaleFactorRoundingPolicy(
+        Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
+    )
+    app = QApplication(sys.argv)
+    app.setApplicationName("Senior Fit Daily")
+    app.setStyle("Fusion")
+    app.setStyleSheet(build_stylesheet(get_large_text()))
+    app.setWindowIcon(make_app_icon())
+
+    window = MainWindow()
+    window.setWindowIcon(make_app_icon())
+    window.show()
+    return app.exec()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
